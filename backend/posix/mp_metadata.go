@@ -46,6 +46,15 @@ func (m partETagsMeta) Unwrap() meta.MetadataStorer {
 }
 
 func (m partETagsMeta) StoreAttribute(f *os.File, bucket, object, attribute string, value []byte) error {
+	// A delete marker is read by the presence of its attribute, not its
+	// value, but an empty value is lost after a crash on ZFS: its intent log
+	// records an empty xattr like a removal, and replay stops at it with
+	// ENOENT, dropping what was logged after it (openzfs/zfs#19901). The
+	// copies of a marker made with an empty value get one too.
+	if attribute == deleteMarkerKey && len(value) == 0 {
+		value = []byte("1")
+	}
+
 	err := m.MetadataStorer.StoreAttribute(f, bucket, object, attribute, value)
 	if err == nil {
 		return nil

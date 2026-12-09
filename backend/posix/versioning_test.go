@@ -506,3 +506,99 @@ func TestDeleteMarkerPublishFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestDeleteMarkerValueNotEmpty covers the value stored for the delete
+// marker attribute: never empty, as an empty xattr value is lost after a
+// crash on ZFS (openzfs/zfs#19901). That holds for a new delete marker, for
+// a delete marker archived by a put over it, for one stored with an empty
+// value before this was changed, and for one made current again by
+// deleting the version above it.
+func TestDeleteMarkerValueNotEmpty(t *testing.T) {
+	// New() chdirs into the gateway root; restore the original working
+	// directory when the test completes.
+	t.Chdir(t.TempDir())
+
+	for name, mkMeta := range metaModes(t) {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
+				storer, opts := mkMeta(t)
+				opts.VersioningDir = t.TempDir()
+				return storer, opts
+			})
+
+			ctx := context.Background()
+			bucket := "bucket"
+			createTestBucket(t, p, bucket)
+			if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
+				t.Fatalf("put bucket versioning: %v", err)
+			}
+
+			put := func(key string) string {
+				t.Helper()
+				body := []byte("data")
+				out, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          bytes.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				if err != nil {
+					t.Fatalf("put %v: %v", key, err)
+				}
+				return out.VersionID
+			}
+			del := func(key, versionId string) string {
+				t.Helper()
+				input := &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}
+				if versionId != "" {
+					input.VersionId = &versionId
+				}
+				out, err := p.DeleteObject(ctx, input)
+				if err != nil {
+					t.Fatalf("delete %v version %q: %v", key, versionId, err)
+				}
+				return getString(out.VersionId)
+			}
+			// the stored value, read from the storer under the wrapper
+			value := func(bucket, object string) []byte {
+				t.Helper()
+				v, err := p.meta.Unwrap().RetrieveAttribute(nil, bucket, object, deleteMarkerKey)
+				if err != nil {
+					t.Fatalf("get delete marker of %v: %v", object, err)
+				}
+				return v
+			}
+			vbucket := filepath.Join(p.versioningDir, bucket)
+			vkey := func(key, versionId string) string {
+				return filepath.Join(genObjVersionKey(key), versionId)
+			}
+
+			// a new delete marker
+			put("obj")
+			dm := del("obj", "")
+			assert.NotEmpty(t, value(bucket, "obj"), "new delete marker")
+
+			// a delete marker stored with an empty value, as before
+			err := p.meta.Unwrap().StoreAttribute(nil, bucket, "obj", deleteMarkerKey, []byte{})
+			assert.NoError(t, err)
+			assert.Empty(t, value(bucket, "obj"))
+			isDel, err := p.isObjDeleteMarker(bucket, "obj")
+			assert.NoError(t, err)
+			assert.True(t, isDel, "a delete marker with an empty value is still one")
+
+			// a put archives it with a value
+			v2 := put("obj")
+			assert.NotEmpty(t, value(vbucket, vkey("obj", dm)), "archived delete marker")
+
+			// deleting the put makes the delete marker current again, with
+			// a value even when it was archived with an empty one
+			err = p.meta.Unwrap().StoreAttribute(nil, vbucket, vkey("obj", dm), deleteMarkerKey, []byte{})
+			assert.NoError(t, err)
+			del("obj", v2)
+			assert.NotEmpty(t, value(bucket, "obj"), "restored delete marker")
+			isDel, err = p.isObjDeleteMarker(bucket, "obj")
+			assert.NoError(t, err)
+			assert.True(t, isDel, "restored delete marker")
+		})
+	}
+}
