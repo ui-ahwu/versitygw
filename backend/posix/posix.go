@@ -3319,7 +3319,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 	err = f.link()
 	if err != nil {
-		return res, "", publishErr(objname, err)
+		return res, "", publishErr(objname, key, err)
 	}
 
 	// cleanup tmp dirs
@@ -6154,7 +6154,7 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 
 	err = f.link()
 	if err != nil {
-		return s3response.PutObjectOutput{}, publishErr(name, err)
+		return s3response.PutObjectOutput{}, publishErr(name, *po.Key, err)
 	}
 
 	return s3response.PutObjectOutput{
@@ -6176,13 +6176,18 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 }
 
 // publishErr returns the error for a request that failed to publish the
-// object at path name in the namespace
-func publishErr(name string, err error) error {
+// object with the given key at path name in the namespace
+func publishErr(name, key string, err error) error {
 	switch {
 	case errors.Is(err, syscall.EDQUOT):
 		return s3err.GetAPIError(s3err.ErrQuotaExceeded)
 	case errors.Is(err, syscall.ENOSPC):
 		return s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)
+	case isErrNameTooLong(err):
+		// The stat before the upload only sees a name that is too long
+		// when its parent directory exists. Under a new directory the
+		// name is first checked when the object is published.
+		return s3err.GetKeyTooLongErr(int64(len(key)), 1024)
 	}
 	var apiErr s3err.APIError
 	if errors.As(err, &apiErr) {
