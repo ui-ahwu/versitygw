@@ -448,10 +448,47 @@ func (p *Posix) falloc(tmp *tmpfile) error {
 	switch {
 	case errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS):
 		p.fallocUnsupported.Store(tmp.bucket, struct{}{})
-	case errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.ENOSPC):
+	case errors.Is(err, syscall.EDQUOT):
 		return err
+	case errors.Is(err, syscall.ENOSPC):
+		return noSpaceErr(tmp)
 	}
 	return nil
+}
+
+// freeSpace returns the bytes available to unprivileged users on the
+// filesystem holding path. Swapped out by tests.
+var freeSpace = func(path string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return st.Bavail * uint64(st.Bsize), nil
+}
+
+// noSpaceErr sorts out a fallocate ENOSPC for tmp.
+//
+// ZFS checks the length against only about 91% of the free space
+// (zfs_fallocate_reserve_percent), so an object that still fits is let
+// through, without preallocation, as before falloc returned errors.
+//
+// ZFS also answers ENOSPC, not EDQUOT, when a dataset quota is the limit. If
+// the directory holding the bucket has room for the object, the limit is the
+// bucket's own quota, so the upload gets EDQUOT; otherwise the filesystem is
+// full and it keeps ENOSPC.
+func noSpaceErr(tmp *tmpfile) error {
+	size := uint64(tmp.size)
+	if free, err := freeSpace(tmp.bucket); err == nil && size <= free {
+		return nil
+	}
+	dir, err := filepath.EvalSymlinks(tmp.bucket)
+	if err != nil {
+		return syscall.ENOSPC
+	}
+	if free, err := freeSpace(filepath.Dir(dir)); err == nil && size <= free {
+		return syscall.EDQUOT
+	}
+	return syscall.ENOSPC
 }
 
 const (

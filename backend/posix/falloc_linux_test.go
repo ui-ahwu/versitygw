@@ -101,8 +101,9 @@ func TestFallocSkipsCachedBucket(t *testing.T) {
 // the caller, so the upload is refused at once, and that any other error is
 // still ignored.
 func TestFallocReturnsNoSpace(t *testing.T) {
-	real := fallocate
-	defer func() { fallocate = real }()
+	real, realFree := fallocate, freeSpace
+	defer func() { fallocate, freeSpace = real, realFree }()
+	freeSpace = func(string) (uint64, error) { return 0, nil }
 
 	for _, tc := range []struct {
 		errno syscall.Errno
@@ -129,9 +130,10 @@ func TestFallocReturnsNoSpace(t *testing.T) {
 // TestOpenTmpFileRefusesNoSpace checks that openTmpFile returns the fallocate
 // ENOSPC before any data is written and leaves no temp file behind.
 func TestOpenTmpFileRefusesNoSpace(t *testing.T) {
-	real := fallocate
-	defer func() { fallocate = real }()
+	real, realFree := fallocate, freeSpace
+	defer func() { fallocate, freeSpace = real, realFree }()
 	fallocate = func(fd int, mode uint32, off, length int64) error { return syscall.ENOSPC }
+	freeSpace = func(string) (uint64, error) { return 0, nil }
 
 	dir := t.TempDir()
 	for _, forceNoTmpFile := range []bool{false, true} {
@@ -146,6 +148,65 @@ func TestOpenTmpFileRefusesNoSpace(t *testing.T) {
 		left, _ := os.ReadDir(dir)
 		if len(left) != 0 {
 			t.Fatalf("forceNoTmpFile=%v: %d files left in the temp dir", forceNoTmpFile, len(left))
+		}
+	}
+}
+
+// TestNoSpaceErrSortsENOSPC checks how a fallocate ENOSPC is sorted: an object
+// that fits in the bucket's free space goes on (ZFS refuses early), one that
+// fits only in the directory holding the bucket hit the bucket's quota
+// (EDQUOT), and one that fits in neither found the filesystem full (ENOSPC).
+func TestNoSpaceErrSortsENOSPC(t *testing.T) {
+	realFree := freeSpace
+	defer func() { freeSpace = realFree }()
+
+	root := t.TempDir()
+	pool := filepath.Join(t.TempDir(), "pool")
+	for _, d := range []string{filepath.Join(root, "bkt"), filepath.Join(pool, "linked")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(pool, "linked"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name                string
+		bucket              string
+		bucketFree, dirFree uint64
+		want                error
+	}{
+		{"fits in the bucket", "bkt", 120, 0, nil},
+		{"bucket quota", "bkt", 100, 1000, syscall.EDQUOT},
+		{"filesystem full", "bkt", 100, 100, syscall.ENOSPC},
+		{"bucket link, quota", "link", 100, 1000, syscall.EDQUOT},
+		{"statfs fails", "bkt", 0, 0, syscall.ENOSPC},
+	} {
+		bucket := filepath.Join(root, tc.bucket)
+		// the directory holding the bucket, after following a bucket link
+		dir := root
+		if tc.bucket == "link" {
+			dir = pool
+		}
+		freeSpace = func(path string) (uint64, error) {
+			switch path {
+			case bucket:
+				if tc.name == "statfs fails" {
+					return 0, syscall.EIO
+				}
+				return tc.bucketFree, nil
+			case dir:
+				if tc.name == "statfs fails" {
+					return 0, syscall.EIO
+				}
+				return tc.dirFree, nil
+			}
+			t.Errorf("%s: statfs of unexpected path %s", tc.name, path)
+			return 0, syscall.ENOENT
+		}
+		if got := noSpaceErr(&tmpfile{bucket: bucket, size: 120}); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
