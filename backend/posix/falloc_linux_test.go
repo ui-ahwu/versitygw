@@ -17,10 +17,13 @@
 package posix
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/versity/versitygw/auth"
 )
 
 // TestFallocCachesUnsupported checks that a fallocate rejection is stored for
@@ -91,5 +94,58 @@ func TestFallocSkipsCachedBucket(t *testing.T) {
 	}
 	if got := blocks(true); got != 0 {
 		t.Fatalf("cached bucket: st_blocks = %d, want 0", got)
+	}
+}
+
+// TestFallocReturnsNoSpace checks that EDQUOT and ENOSPC from fallocate reach
+// the caller, so the upload is refused at once, and that any other error is
+// still ignored.
+func TestFallocReturnsNoSpace(t *testing.T) {
+	real := fallocate
+	defer func() { fallocate = real }()
+
+	for _, tc := range []struct {
+		errno syscall.Errno
+		want  error
+	}{
+		{syscall.EDQUOT, syscall.EDQUOT},
+		{syscall.ENOSPC, syscall.ENOSPC},
+		{syscall.EIO, nil},
+	} {
+		fallocate = func(fd int, mode uint32, off, length int64) error { return tc.errno }
+		f, err := os.CreateTemp(t.TempDir(), "falloc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &Posix{}
+		got := p.falloc(&tmpfile{f: f, bucket: "bucket", size: 1 << 20})
+		f.Close()
+		if got != tc.want {
+			t.Errorf("fallocate %v: falloc returned %v, want %v", tc.errno, got, tc.want)
+		}
+	}
+}
+
+// TestOpenTmpFileRefusesNoSpace checks that openTmpFile returns the fallocate
+// ENOSPC before any data is written and leaves no temp file behind.
+func TestOpenTmpFileRefusesNoSpace(t *testing.T) {
+	real := fallocate
+	defer func() { fallocate = real }()
+	fallocate = func(fd int, mode uint32, off, length int64) error { return syscall.ENOSPC }
+
+	dir := t.TempDir()
+	for _, forceNoTmpFile := range []bool{false, true} {
+		p := &Posix{newDirPerm: 0o755, newFilePerm: 0o644, forceNoTmpFile: forceNoTmpFile}
+		f, err := p.openTmpFile(dir, "bucket", "obj", 1<<20, auth.Account{}, true, odirectNotAllowed)
+		if f != nil {
+			f.cleanup()
+		}
+		if !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("forceNoTmpFile=%v: err %v, want ENOSPC", forceNoTmpFile, err)
+		}
+		left, _ := os.ReadDir(dir)
+		if len(left) != 0 {
+			t.Fatalf("forceNoTmpFile=%v: %d files left in the temp dir", forceNoTmpFile, len(left))
+		}
 	}
 }

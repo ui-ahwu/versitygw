@@ -177,9 +177,12 @@ func (p *Posix) openTmpFileIn(otmpDir, tmpDir, bucket, obj string, size int64, a
 		fsync:       p.fsync,
 	}
 
-	// falloc is best effort, its fine if this fails
+	// falloc is best effort, except that a size that cannot fit fails now
 	if size > 0 && dofalloc {
-		p.falloc(tmp)
+		if err := p.falloc(tmp); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 
 	if doChown {
@@ -408,9 +411,13 @@ func (p *Posix) openMkTemp(dir, bucket, obj string, size int64, dofalloc bool, u
 		newFilePerm: p.newFilePerm,
 		fsync:       p.fsync,
 	}
-	// falloc is best effort, its fine if this fails
+	// falloc is best effort, except that a size that cannot fit fails now
 	if size > 0 && dofalloc {
-		p.falloc(tmp)
+		if err := p.falloc(tmp); err != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return nil, err
+		}
 	}
 
 	if doChown {
@@ -429,14 +436,22 @@ func (p *Posix) openMkTemp(dir, bucket, obj string, size int64, dofalloc bool, u
 var fallocate = syscall.Fallocate
 
 // falloc preallocates tmp, skipping bucket paths that rejected fallocate.
-func (p *Posix) falloc(tmp *tmpfile) {
+// It returns EDQUOT or ENOSPC, so an upload that cannot fit is refused before
+// its body is read: near a quota some filesystems (ZFS) make each write wait
+// for a sync, and the write that finally fails can take minutes. Any other
+// error is ignored and the upload goes on without preallocation.
+func (p *Posix) falloc(tmp *tmpfile) error {
 	if _, ok := p.fallocUnsupported.Load(tmp.bucket); ok {
-		return
+		return nil
 	}
 	err := fallocate(int(tmp.f.Fd()), 0, 0, tmp.size)
-	if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) {
+	switch {
+	case errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS):
 		p.fallocUnsupported.Store(tmp.bucket, struct{}{})
+	case errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.ENOSPC):
+		return err
 	}
+	return nil
 }
 
 const (
