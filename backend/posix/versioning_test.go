@@ -602,3 +602,85 @@ func TestDeleteMarkerValueNotEmpty(t *testing.T) {
 		})
 	}
 }
+
+// TestNullVersionPrevNotEmpty covers the place recorded for a null version
+// archived as the oldest version: never an empty value, as an empty xattr
+// value is lost after a crash on ZFS (openzfs/zfs#19901), and the versions
+// are listed in the same order as with the empty value stored before.
+func TestNullVersionPrevNotEmpty(t *testing.T) {
+	// New() chdirs into the gateway root; restore the original working
+	// directory when the test completes.
+	t.Chdir(t.TempDir())
+
+	for name, mkMeta := range metaModes(t) {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
+				storer, opts := mkMeta(t)
+				opts.VersioningDir = t.TempDir()
+				return storer, opts
+			})
+
+			ctx := context.Background()
+			bucket, key := "bucket", "obj"
+			createTestBucket(t, p, bucket)
+			setStatus := func(status types.BucketVersioningStatus) {
+				t.Helper()
+				if err := p.PutBucketVersioning(ctx, bucket, status); err != nil {
+					t.Fatalf("put bucket versioning %v: %v", status, err)
+				}
+			}
+			put := func() string {
+				t.Helper()
+				body := []byte("data")
+				out, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          bytes.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				if err != nil {
+					t.Fatalf("put: %v", err)
+				}
+				return out.VersionID
+			}
+			// the version ids as listed, newest first
+			versions := func() []string {
+				t.Helper()
+				out, err := p.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+					Bucket: &bucket, MaxKeys: aws.Int32(1000),
+				})
+				if err != nil {
+					t.Fatalf("list object versions: %v", err)
+				}
+				var ids []string
+				for _, v := range out.Versions {
+					ids = append(ids, getString(v.VersionId))
+				}
+				return ids
+			}
+			vbucket := filepath.Join(p.versioningDir, bucket)
+			vkey := filepath.Join(genObjVersionKey(key), nullVersionId)
+
+			// a null version, then versioning turned on: a delete archives
+			// the null version as the oldest one
+			setStatus(types.BucketVersioningStatusSuspended)
+			put()
+			setStatus(types.BucketVersioningStatusEnabled)
+			_, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+			assert.NoError(t, err)
+
+			prev, err := p.meta.Unwrap().RetrieveAttribute(nil, vbucket, vkey, nullVersionPrevKey)
+			assert.NoError(t, err)
+			assert.NotEmpty(t, prev, "place of the oldest null version")
+
+			v2 := put()
+			want := []string{v2, nullVersionId}
+			assert.Equal(t, want, versions())
+
+			// the empty value stored before lists the same order
+			err = p.meta.Unwrap().StoreAttribute(nil, vbucket, vkey, nullVersionPrevKey, []byte{})
+			assert.NoError(t, err)
+			assert.Equal(t, want, versions(), "with the empty value stored before")
+		})
+	}
+}

@@ -238,6 +238,9 @@ const (
 	mpObjectLockKey    = "mp-object-lock"
 
 	nullVersionId = "null"
+	// nullVersionOldest is the place of a null version older than every
+	// version: it sorts before every ulid version id, as an empty value does
+	nullVersionOldest = "0"
 
 	doFalloc   = true
 	skipFalloc = false
@@ -1803,6 +1806,12 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 		prev, err := newestObjVersionId(filepath.Join(versionBucketPath, genObjVersionKey(key)))
 		if err != nil {
 			return versionPath, fmt.Errorf("get newest object version: %w", err)
+		}
+		if prev == "" {
+			// the null version is the oldest one. An empty value is lost
+			// after a crash on ZFS, and the replay stops at it
+			// (openzfs/zfs#19901), so it's stored as nullVersionOldest
+			prev = nullVersionOldest
 		}
 		err = p.meta.StoreAttribute(f.File(), versionPath, "", nullVersionPrevKey, []byte(prev))
 		if err != nil {
@@ -6849,7 +6858,8 @@ func newestObjVersionId(versionPath string) (string, error) {
 // an object, among the versions ordered by their ulid version ids
 type nullVersionPos struct {
 	// prev is the id of the newest version older than the null version,
-	// empty if the null version is the oldest one
+	// nullVersionOldest, or empty as stored before it, if the null version
+	// is the oldest one
 	prev string
 	// modTime places a null version that was moved to the versioning
 	// directory before its place was recorded
