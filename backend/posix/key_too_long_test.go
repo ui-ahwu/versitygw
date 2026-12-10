@@ -19,6 +19,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -115,4 +118,66 @@ func completeOnePart(p *Posix, bucket, key string) error {
 		},
 	})
 	return err
+}
+
+// An upload refused when the object is published must not leave behind the
+// parent directories that publishing made: they hold no object, so a listing
+// shows nothing, but they keep the bucket from being deleted. Directories
+// that hold other objects, or that were uploaded as objects, stay.
+func TestPublishFailureRemovesNewParents(t *testing.T) {
+	long := strings.Repeat("a", 256)
+	ops := map[string]func(p *Posix, bucket, key string) error{
+		"put": func(p *Posix, bucket, key string) error {
+			_, err := testPut(p, bucket, key, []byte("x"), nil, nil)
+			return err
+		},
+		"multipart": completeOnePart,
+	}
+
+	for _, noTmp := range []bool{false, true} {
+		for opName, op := range ops {
+			t.Run(fmt.Sprintf("notmp=%v/%s", noTmp, opName), func(t *testing.T) {
+				root := t.TempDir()
+				p, err := New(root, meta.XattrMeta{}, PosixOpts{NewDirPerm: 0755, ForceNoTmpFile: noTmp})
+				if err != nil {
+					t.Fatalf("new posix: %v", err)
+				}
+				createTestBucket(t, p, "bucket")
+				if _, err := testPut(p, "bucket", "exist/obj", []byte("x"), nil, nil); err != nil {
+					t.Fatalf("put exist/obj: %v", err)
+				}
+				if _, err := testPut(p, "bucket", "dirobj/", nil, nil, nil); err != nil {
+					t.Fatalf("put dirobj/: %v", err)
+				}
+
+				for _, key := range []string{"newdir/sub/" + long, "exist/new/" + long, "dirobj/new/" + long} {
+					var ktl s3err.KeyTooLongError
+					if err := op(p, "bucket", key); !errors.As(err, &ktl) {
+						t.Fatalf("%s: got %v, want KeyTooLongError", key, err)
+					}
+				}
+
+				bucketPath := filepath.Join(root, "bucket")
+				for _, gone := range []string{"newdir", "exist/new", "dirobj/new"} {
+					if _, err := os.Stat(filepath.Join(bucketPath, gone)); !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("%s: stat err %v, want not exist", gone, err)
+					}
+				}
+				for _, kept := range []string{"exist/obj", "dirobj"} {
+					if _, err := os.Stat(filepath.Join(bucketPath, kept)); err != nil {
+						t.Errorf("%s: %v, want kept", kept, err)
+					}
+				}
+
+				for _, key := range []string{"exist/obj", "dirobj/"} {
+					if _, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String("bucket"), Key: aws.String(key)}); err != nil {
+						t.Fatalf("delete %s: %v", key, err)
+					}
+				}
+				if err := p.DeleteBucket(context.Background(), "bucket"); err != nil {
+					t.Fatalf("delete bucket: %v", err)
+				}
+			})
+		}
+	}
 }
