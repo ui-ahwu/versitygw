@@ -95,7 +95,7 @@ func VerifyPresignedV4Signature(root RootUserConfig, iam auth.IAMService, region
 				return r
 			})
 			// Content-Length has to be set for data uploads: PutObject, UploadPart
-			if contentLengthStr == "" {
+			if contentLengthStr == "" || !contentLengthSent(ctx) {
 				return s3err.GetAPIError(s3err.ErrMissingContentLength)
 			}
 			// the upload limit for big data actions: PutObject, UploadPart

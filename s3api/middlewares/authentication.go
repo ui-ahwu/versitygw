@@ -15,6 +15,7 @@
 package middlewares
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"strconv"
@@ -176,7 +177,7 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 			}
 
 			// Content-Length has to be set for data uploads: PutObject, UploadPart
-			if contentLengthStr == "" {
+			if contentLengthStr == "" || !contentLengthSent(ctx) {
 				return s3err.GetAPIError(s3err.ErrMissingContentLength)
 			}
 			// the upload limit for big data actions: PutObject, UploadPart
@@ -202,4 +203,17 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 
 		return nil
 	}
+}
+
+// contentLengthSent reports whether the client sent a Content-Length header.
+// fasthttp sets Content-Length to 0 on a request sent with neither
+// Content-Length nor Transfer-Encoding, as it has no body, so the parsed
+// header can't tell it from an empty upload; the raw headers, as sent, can.
+func contentLengthSent(ctx fiber.Ctx) bool {
+	for key := range ctx.Request().Header.AllInOrder() {
+		if bytes.EqualFold(key, []byte(fiber.HeaderContentLength)) {
+			return true
+		}
+	}
+	return false
 }
