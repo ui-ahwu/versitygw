@@ -451,6 +451,9 @@ func (p *Posix) falloc(tmp *tmpfile) error {
 	case errors.Is(err, syscall.EDQUOT):
 		return err
 	case errors.Is(err, syscall.ENOSPC):
+		// ext4 keeps the blocks a failed fallocate got: free them so they
+		// count as free space, for the wait below and for other writers
+		tmp.f.Truncate(0)
 		return noSpaceErr(tmp)
 	}
 	return nil

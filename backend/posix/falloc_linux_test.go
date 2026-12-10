@@ -222,6 +222,40 @@ func TestNoSpaceErrSortsENOSPC(t *testing.T) {
 	}
 }
 
+// TestFallocFreesPartialAllocation checks that a fallocate that fails with
+// ENOSPC after taking part of the length (as ext4 does) leaves nothing
+// allocated while the upload waits for room or is refused.
+func TestFallocFreesPartialAllocation(t *testing.T) {
+	noWait(t)
+	real, realFree := fallocate, freeSpace
+	defer func() { fallocate, freeSpace = real, realFree }()
+	freeSpace = func(string) (uint64, error) { return 0, nil }
+	fallocate = func(fd int, mode uint32, off, length int64) error {
+		// take half of the length, then run out of space
+		if err := syscall.Ftruncate(fd, length/2); err != nil {
+			return err
+		}
+		return syscall.ENOSPC
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "falloc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	p := &Posix{}
+	if err := p.falloc(&tmpfile{f: f, bucket: t.TempDir(), size: 1 << 20}); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("falloc: got %v, want ENOSPC", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 0 {
+		t.Fatalf("temp file keeps %d bytes after a failed fallocate, want 0", fi.Size())
+	}
+}
+
 // noWait makes an upload that does not fit be refused without waiting.
 func noWait(t *testing.T) {
 	real := noSpaceWait
