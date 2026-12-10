@@ -3319,9 +3319,6 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 	err = f.link()
 	if err != nil {
-		// Publishing makes the object's missing parent directories. When
-		// it fails they are left empty: remove them, as a delete would.
-		p.removeParents(bucket, object)
 		return res, "", publishErr(objname, key, err)
 	}
 
@@ -6157,9 +6154,6 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 
 	err = f.link()
 	if err != nil {
-		// Publishing makes the object's missing parent directories. When
-		// it fails they are left empty: remove them, as a delete would.
-		p.removeParents(*po.Bucket, object)
 		return s3response.PutObjectOutput{}, publishErr(name, *po.Key, err)
 	}
 
