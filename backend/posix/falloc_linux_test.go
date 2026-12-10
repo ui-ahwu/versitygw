@@ -17,13 +17,20 @@
 package posix
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/backend/meta"
+	"github.com/versity/versitygw/s3response"
 )
 
 // TestFallocCachesUnsupported checks that a fallocate rejection is stored for
@@ -208,5 +215,71 @@ func TestNoSpaceErrSortsENOSPC(t *testing.T) {
 		if got := noSpaceErr(&tmpfile{bucket: bucket, size: 120}); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestVersionCopiesIgnoreNoSpace checks that copying a version into or out of
+// the versioning directory is never refused by a fallocate that cannot fit:
+// the copy may clone the blocks and need no new space. A failed restore
+// would leave the object removed and its previous version unreachable.
+func TestVersionCopiesIgnoreNoSpace(t *testing.T) {
+	// New() chdirs into the gateway root; restore the original working
+	// directory when the test completes.
+	t.Chdir(t.TempDir())
+
+	for name, mkMeta := range metaModes(t) {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
+				storer, opts := mkMeta(t)
+				opts.VersioningDir = t.TempDir()
+				return storer, opts
+			})
+			ctx := context.Background()
+			bucket, key := "bucket", "obj"
+			createTestBucket(t, p, bucket)
+			if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
+				t.Fatal(err)
+			}
+			put := func(body []byte) string {
+				t.Helper()
+				out, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          bytes.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				if err != nil {
+					t.Fatalf("put: %v", err)
+				}
+				return out.VersionID
+			}
+			v1 := put([]byte("version one"))
+			v2 := put([]byte("two"))
+
+			// from here every fallocate answers ENOSPC with no free space
+			realFalloc, realFree := fallocate, freeSpace
+			t.Cleanup(func() { fallocate, freeSpace = realFalloc, realFree })
+			fallocate = func(int, uint32, int64, int64) error { return syscall.ENOSPC }
+			freeSpace = func(string) (uint64, error) { return 0, nil }
+
+			// deleting the current version restores v1 from the versioning
+			// directory
+			if _, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, VersionId: &v2}); err != nil {
+				t.Fatalf("delete version %v: %v", v2, err)
+			}
+			got, err := os.ReadFile(p.ObjectPath(bucket, key))
+			if err != nil || string(got) != "version one" {
+				t.Fatalf("after deleting %v: object %q, %v; want version %v", v2, got, err, v1)
+			}
+
+			// a delete marker archives v1 into the versioning directory
+			if _, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			got, err = os.ReadFile(filepath.Join(p.versioningDir, bucket, genObjVersionKey(key), v1))
+			if err != nil || string(got) != "version one" {
+				t.Fatalf("archived %v: %q, %v", v1, got, err)
+			}
+		})
 	}
 }

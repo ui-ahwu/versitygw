@@ -1749,8 +1749,10 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 	versionBucketPath := filepath.Join(p.versioningDir, bucket)
 	versioningKey := filepath.Join(genObjVersionKey(key), versionId)
 	versionTmpPath := filepath.Join(versionBucketPath, MetaTmpDir)
+	// skipFalloc: the copy below may clone the blocks (copy_file_range) and
+	// need no new space, so a fallocate that cannot fit must not refuse it
 	f, err := p.openTmpFile(versionTmpPath, versionBucketPath, versioningKey,
-		size, acc, doFalloc, odirectNotAllowed)
+		size, acc, skipFalloc, odirectNotAllowed)
 	if err != nil {
 		return versionPath, err
 	}
@@ -6551,8 +6553,10 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 					acct = auth.Account{}
 				}
 
+				// skipFalloc, as for createObjVersion: the copy may clone
+				// the blocks and need no new space
 				f, err := p.openObjectTmpFile(bucket, object,
-					srcObjVersion.Size(), acct, doFalloc, odirectNotAllowed)
+					srcObjVersion.Size(), acct, skipFalloc, odirectNotAllowed)
 				if err != nil {
 					return nil, fmt.Errorf("open tmp file: %w", err)
 				}
