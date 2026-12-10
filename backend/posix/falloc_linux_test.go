@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -108,6 +109,7 @@ func TestFallocSkipsCachedBucket(t *testing.T) {
 // the caller, so the upload is refused at once, and that any other error is
 // still ignored.
 func TestFallocReturnsNoSpace(t *testing.T) {
+	noWait(t)
 	real, realFree := fallocate, freeSpace
 	defer func() { fallocate, freeSpace = real, realFree }()
 	freeSpace = func(string) (uint64, error) { return 0, nil }
@@ -137,6 +139,7 @@ func TestFallocReturnsNoSpace(t *testing.T) {
 // TestOpenTmpFileRefusesNoSpace checks that openTmpFile returns the fallocate
 // ENOSPC before any data is written and leaves no temp file behind.
 func TestOpenTmpFileRefusesNoSpace(t *testing.T) {
+	noWait(t)
 	real, realFree := fallocate, freeSpace
 	defer func() { fallocate, freeSpace = real, realFree }()
 	fallocate = func(fd int, mode uint32, off, length int64) error { return syscall.ENOSPC }
@@ -164,6 +167,7 @@ func TestOpenTmpFileRefusesNoSpace(t *testing.T) {
 // fits only in the directory holding the bucket hit the bucket's quota
 // (EDQUOT), and one that fits in neither found the filesystem full (ENOSPC).
 func TestNoSpaceErrSortsENOSPC(t *testing.T) {
+	noWait(t)
 	realFree := freeSpace
 	defer func() { freeSpace = realFree }()
 
@@ -214,6 +218,65 @@ func TestNoSpaceErrSortsENOSPC(t *testing.T) {
 		}
 		if got := noSpaceErr(&tmpfile{bucket: bucket, size: 120}); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// noWait makes an upload that does not fit be refused without waiting.
+func noWait(t *testing.T) {
+	real := noSpaceWait
+	noSpaceWait = 0
+	t.Cleanup(func() { noSpaceWait = real })
+}
+
+// TestNoSpaceErrWaitsForRoom checks that an upload that does not fit waits,
+// for a bounded time, for the space a delete frees: it goes on as soon as the
+// object fits, and is refused once noSpaceWait has passed.
+func TestNoSpaceErrWaitsForRoom(t *testing.T) {
+	realFree, realWait, realPoll := freeSpace, noSpaceWait, noSpacePoll
+	defer func() { freeSpace, noSpaceWait, noSpacePoll = realFree, realWait, realPoll }()
+	noSpaceWait, noSpacePoll = 200*time.Millisecond, 10*time.Millisecond
+
+	root := t.TempDir()
+	bucket := filepath.Join(root, "bkt")
+	if err := os.MkdirAll(bucket, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		fitsAfter int // reads of the bucket's free space before it fits, 0: never
+		want      error
+		minTime   time.Duration
+		maxTime   time.Duration
+	}{
+		{"fits on the third read", 3, nil, 20 * time.Millisecond, 150 * time.Millisecond},
+		{"never fits", 0, syscall.EDQUOT, 180 * time.Millisecond, 400 * time.Millisecond},
+	} {
+		reads := 0
+		freeSpace = func(path string) (uint64, error) {
+			if path != bucket {
+				return 1000, nil // the directory holding the bucket has room
+			}
+			reads++
+			if tc.fitsAfter > 0 && reads >= tc.fitsAfter {
+				return 120, nil
+			}
+			return 100, nil
+		}
+		start := time.Now()
+		got := noSpaceErr(&tmpfile{bucket: bucket, size: 120})
+		took := time.Since(start)
+		if got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+		if took < tc.minTime || took > tc.maxTime {
+			t.Errorf("%s: took %v, want %v to %v", tc.name, took, tc.minTime, tc.maxTime)
+		}
+		if tc.fitsAfter > 0 && reads != tc.fitsAfter {
+			t.Errorf("%s: %d reads, want %d", tc.name, reads, tc.fitsAfter)
+		}
+		if tc.fitsAfter == 0 && reads > 21 {
+			t.Errorf("%s: %d reads in a 200ms wait polled every 10ms", tc.name, reads)
 		}
 	}
 }

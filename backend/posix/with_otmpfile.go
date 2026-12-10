@@ -466,11 +466,22 @@ var freeSpace = func(path string) (uint64, error) {
 	return st.Bavail * uint64(st.Bsize), nil
 }
 
+// noSpaceWait bounds how long an upload that does not fit waits for the
+// space a delete frees: ZFS counts that space only once it is synced, a few
+// seconds after the delete. noSpacePoll is how often the free space is read
+// again meanwhile. Swapped out by tests.
+var (
+	noSpaceWait = 6 * time.Second
+	noSpacePoll = 250 * time.Millisecond
+)
+
 // noSpaceErr sorts out a fallocate ENOSPC for tmp.
 //
 // ZFS checks the length against only about 91% of the free space
 // (zfs_fallocate_reserve_percent), so an object that still fits is let
-// through, without preallocation, as before falloc returned errors.
+// through, without preallocation, as before falloc returned errors. An
+// object that does not fit yet waits up to noSpaceWait for room, so that an
+// upload sent right after a delete that made room for it goes on.
 //
 // ZFS also answers ENOSPC, not EDQUOT, when a dataset quota is the limit. If
 // the directory holding the bucket has room for the object, the limit is the
@@ -478,8 +489,15 @@ var freeSpace = func(path string) (uint64, error) {
 // full and it keeps ENOSPC.
 func noSpaceErr(tmp *tmpfile) error {
 	size := uint64(tmp.size)
-	if free, err := freeSpace(tmp.bucket); err == nil && size <= free {
-		return nil
+	deadline := time.Now().Add(noSpaceWait)
+	for {
+		if free, err := freeSpace(tmp.bucket); err == nil && size <= free {
+			return nil
+		}
+		if !time.Now().Add(noSpacePoll).Before(deadline) {
+			break
+		}
+		time.Sleep(noSpacePoll)
 	}
 	dir, err := filepath.EvalSymlinks(tmp.bucket)
 	if err != nil {
