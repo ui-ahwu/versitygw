@@ -30,17 +30,18 @@ import (
 	"github.com/versity/versitygw/s3response"
 )
 
-// A key whose last component is longer than the filesystem allows must fail
-// with KeyTooLongError wherever it lands: at the bucket root, under an
-// existing directory, and under a directory that does not exist yet. A put
-// under a new directory and every multipart upload first check the name when
-// the object is published.
+// A key with a component longer than the filesystem allows must fail with
+// KeyTooLongError wherever it lands: at the bucket root, under an existing
+// directory, under a directory that does not exist yet, and when the long
+// component is a directory. A put under a new directory and every multipart
+// upload first check the last component when the object is published.
 func TestPublishKeyTooLong(t *testing.T) {
 	long := strings.Repeat("a", 256)
 	keys := map[string]string{
 		"root":         long,
 		"existing dir": "exist/" + long,
 		"new dir":      "newdir/" + long,
+		"long dir":     "newdir/" + long + "/obj",
 	}
 	ops := map[string]func(p *Posix, bucket, key string) error{
 		"put": func(p *Posix, bucket, key string) error {

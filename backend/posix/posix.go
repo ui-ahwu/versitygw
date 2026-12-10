@@ -3187,6 +3187,9 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	if dir != "" {
 		uid, gid, doChown := p.getChownIDs(acct)
 		err = p.mkdirAll(dir, uid, gid, doChown)
+		if isErrNameTooLong(err) {
+			return res, "", s3err.GetKeyTooLongErr(int64(len(key)), 1024)
+		}
 		if err != nil {
 			return res, "", err
 		}
@@ -6184,9 +6187,10 @@ func publishErr(name, key string, err error) error {
 	case errors.Is(err, syscall.ENOSPC):
 		return s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)
 	case isErrNameTooLong(err):
-		// The stat before the upload only sees a name that is too long
-		// when its parent directory exists. Under a new directory the
-		// name is first checked when the object is published.
+		// A put stats the object before the upload, but that only sees
+		// a name that is too long when its parent directory exists, and
+		// a multipart upload never stats the final name: in both cases
+		// the name is first checked when the object is published.
 		return s3err.GetKeyTooLongErr(int64(len(key)), 1024)
 	}
 	var apiErr s3err.APIError
