@@ -32,6 +32,9 @@ import (
 // all the attributes of a file share a small space. So the ETags give way:
 // the metadata is stored without them when it doesn't fit with them, and
 // they are dropped from an object when another of its attributes doesn't fit.
+// It also gives a delete marker a non-empty value, as every attribute write of
+// the gateway, copies of a marker included, goes through it (see
+// StoreAttribute).
 //
 // Only the methods of meta.MetadataStorer are promoted from the storer it
 // wraps, so an optional interface of that storer, such as
