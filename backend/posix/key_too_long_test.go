@@ -33,15 +33,16 @@ import (
 // A key with a component longer than the filesystem allows must fail with
 // KeyTooLongError wherever it lands: at the bucket root, under an existing
 // directory, under a directory that does not exist yet, and when the long
-// component is a directory. A put under a new directory and every multipart
-// upload first check the last component when the object is published.
+// component is a directory. A put or copy under a new directory and every
+// multipart upload first check the last component when the object is
+// published.
 func TestPublishKeyTooLong(t *testing.T) {
 	long := strings.Repeat("a", 256)
 	keys := map[string]string{
 		"root":         long,
 		"existing dir": "exist/" + long,
-		"new dir":      "newdir/" + long,
-		"long dir":     "newdir/" + long + "/obj",
+		"new dir":      "new/newdir/" + long,
+		"long dir":     "new/longdir/" + long + "/obj",
 	}
 	ops := map[string]func(p *Posix, bucket, key string) error{
 		"put": func(p *Posix, bucket, key string) error {
@@ -71,6 +72,9 @@ func TestPublishKeyTooLong(t *testing.T) {
 		}
 		for opName, op := range ops {
 			for where, key := range keys {
+				// a refused publish can leave its new directories behind:
+				// give each operation and case its own, so they are still new
+				key := strings.Replace(key, "new/", opName+"/", 1)
 				t.Run(fmt.Sprintf("notmp=%v/%s/%s", noTmp, opName, where), func(t *testing.T) {
 					err := op(p, "bucket", key)
 					var ktl s3err.KeyTooLongError
